@@ -126,12 +126,22 @@ def charger_donnees() -> pd.DataFrame:
             f"Colonnes lues dans le Sheets : {[str(c) for c in df.columns]}"
         )
 
-    df = df.dropna(subset=[COL_CODE])
-    df = df[~df[COL_CODE].astype(str).str.contains("Total", case=False, na=False)]
-    df = df.fillna("").reset_index(drop=True)
+    df = df.fillna("")
+
     # Cellules fusionnées : seule la 1re ligne d'un rack contient son nom -> on le propage
+    # (avant de filtrer les lignes, pour ne pas perdre le rack des lignes suivantes)
     if COL_LOC in df.columns:
         df[COL_LOC] = df[COL_LOC].astype(str).str.strip().replace("", pd.NA).ffill().fillna("")
+
+    # On garde les lignes qui ont un article (même sans Code ID) ;
+    # on retire les lignes vides pré-numérotées (INV-457...) et la ligne de total.
+    df = df[df[COL_ARTICLE].astype(str).str.strip() != ""]
+    est_total = (
+        df[COL_CODE].astype(str).str.contains("total", case=False)
+        | df[COL_ARTICLE].astype(str).str.contains(r"^\s*total", case=False)
+    )
+    df = df[~est_total]
+    df = df.reset_index(drop=True)
 
     df["_qte"] = _en_entier(df[COL_QTE])
     return df
@@ -217,7 +227,8 @@ def charger_zones() -> dict:
     for _, r in z.iterrows():
         nom = str(r[cols["zone"]]).strip()
         if nom:
-            resultat[nom] = {
+            resultat[_norm(nom)] = {  # clé normalisée : « Grand Armoire » = « Grand armoire »
+                "nom": nom,
                 "photo": url_image(r[cols["photo"]]),
                 "description": str(r[col_desc]).strip() if col_desc else "",
             }
@@ -243,7 +254,8 @@ def filtrer(d: pd.DataFrame, texte: str) -> pd.DataFrame:
 def libelle(r: pd.Series) -> str:
     modele = str(r[COL_MODELE]).strip()
     suffixe = f" [{modele}]" if modele not in ("", "-") else ""
-    return f"{r[COL_CODE]} - {str(r[COL_ARTICLE]).strip()}{suffixe} (stock : {r['_qte']})"
+    code = str(r[COL_CODE]).strip() or "sans code"
+    return f"{code} - {str(r[COL_ARTICLE]).strip()}{suffixe} (stock : {r['_qte']})"
 
 
 # ---------------------------------------------------------------------------
@@ -271,6 +283,10 @@ else:
     COL_ZONE = COL_CAT
     libelle_zone = "📍 Zone / Catégorie :"
 zones = sorted((z for z in df[COL_ZONE].unique() if str(z).strip()), key=_cle_naturelle)
+if COL_ZONE == COL_LOC:
+    # racks décrits dans l'onglet « Zones » mais encore sans article (ex. Rack 4)
+    deja = {_norm(z) for z in zones}
+    zones += [infos["nom"] for cle, infos in charger_zones().items() if cle not in deja]
 options_zone = [TOUTES] + zones
 zone_url = st.query_params.get("zone", "")
 index_defaut = options_zone.index(zone_url) if zone_url in options_zone else 0
@@ -279,7 +295,7 @@ zone = st.selectbox(libelle_zone, options_zone, index=index_defaut)
 df_zone = df if zone == TOUTES else df[df[COL_ZONE] == zone]
 
 # Photo / localisation de la zone (onglet « Zones » du Google Sheets)
-infos_zone = charger_zones().get(zone)
+infos_zone = charger_zones().get(_norm(zone))
 if infos_zone and (infos_zone["photo"] or infos_zone["description"]):
     with st.expander(f"📍 Emplacement : {zone}", expanded=True):
         if infos_zone["description"]:
