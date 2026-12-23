@@ -212,27 +212,80 @@ def url_image(lien) -> str:
     return lien
 
 
-@st.cache_data(ttl=300)
-def charger_zones() -> dict:
-    """Lit l'onglet « Zones » (Zone | Photo | Description). Renvoie {} s'il n'existe pas."""
-    try:
-        z = pd.read_csv(ZONES_URL, dtype=str).fillna("")
-    except Exception:
-        return {}
-    cols = {_norm(c): c for c in z.columns}
-    if "zone" not in cols or "photo" not in cols:
-        return {}
-    col_desc = next((cols[k] for k in ("description", "emplacement", "localisation") if k in cols), None)
+@st.cache_data(ttl=300, show_spinner=False)
+def _lire_zones() -> dict:
+    """Lit l'onglet « Zones » (Zone | Photo | Description).
+    En cas d'erreur, l'exception remonte : Streamlit ne met pas les erreurs en cache."""
+    raw = pd.read_csv(ZONES_URL, header=None, dtype=str).fillna("")
+
+    # Ligne d'en-tête = celle qui contient « Zone » (Google peut la renvoyer comme simple ligne)
+    h = next((i for i, row in raw.iterrows() if any(_norm(c) == "zone" for c in row)), None)
+    if h is None:
+        raise ValueError(f"En-tête « Zone » introuvable dans l'onglet Zones. Colonnes lues : {raw.iloc[0].tolist()}")
+
+    cols = {_norm(c): i for i, c in enumerate(raw.iloc[h])}
+    if "photo" not in cols:
+        raise ValueError(f"Colonne « Photo » introuvable dans l'onglet Zones. Colonnes lues : {raw.iloc[h].tolist()}")
+    i_zone, i_photo = cols["zone"], cols["photo"]
+    i_desc = next((cols[k] for k in ("description", "emplacement", "localisation") if k in cols), None)
+
     resultat = {}
-    for _, r in z.iterrows():
-        nom = str(r[cols["zone"]]).strip()
+    for _, r in raw.iloc[h + 1:].iterrows():
+        nom = str(r.iloc[i_zone]).strip()
         if nom:
             resultat[_norm(nom)] = {  # clé normalisée : « Grand Armoire » = « Grand armoire »
                 "nom": nom,
-                "photo": url_image(r[cols["photo"]]),
-                "description": str(r[col_desc]).strip() if col_desc else "",
+                "photo": str(r.iloc[i_photo]).strip(),
+                "description": str(r.iloc[i_desc]).strip() if i_desc is not None else "",
             }
     return resultat
+
+
+def charger_zones() -> dict:
+    try:
+        st.session_state.pop("err_zones", None)
+        return _lire_zones()
+    except Exception as e:
+        st.session_state["err_zones"] = str(e)
+        return {}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _telecharger_image(lien: str) -> bytes:
+    """Télécharge l'image côté serveur (plus fiable que de laisser le navigateur
+    appeler Google Drive). Lève une exception avec le détail si tout échoue."""
+    i = _id_drive(lien)
+    candidats = (
+        [
+            f"https://drive.google.com/thumbnail?id={i}&sz=w1200",
+            f"https://drive.google.com/uc?export=view&id={i}",
+            f"https://lh3.googleusercontent.com/d/{i}=w1200",
+        ]
+        if i
+        else [lien]
+    )
+    erreurs = []
+    for u in candidats:
+        try:
+            r = requests.get(u, timeout=25, allow_redirects=True, headers={"User-Agent": "Mozilla/5.0"})
+            if r.ok and r.headers.get("content-type", "").lower().startswith("image"):
+                return r.content
+            erreurs.append(f"HTTP {r.status_code} ({r.headers.get('content-type', '?')})")
+        except Exception as e:
+            erreurs.append(str(e)[:100])
+    raise RuntimeError(" | ".join(erreurs))
+
+
+def afficher_photo(lien: str) -> None:
+    lien = str(lien).strip()
+    if not lien:
+        return
+    try:
+        st.image(_telecharger_image(lien), use_container_width=True)
+    except Exception as e:
+        st.warning(f"Photo impossible à charger : {e}")
+        if lien.startswith("http"):
+            st.markdown(f"[Ouvrir la photo dans Google Drive]({lien})")
 
 
 def _cle_naturelle(s) -> list:
@@ -300,8 +353,9 @@ if infos_zone and (infos_zone["photo"] or infos_zone["description"]):
     with st.expander(f"📍 Emplacement : {zone}", expanded=True):
         if infos_zone["description"]:
             st.write(infos_zone["description"])
-        if infos_zone["photo"]:
-            st.image(infos_zone["photo"], use_container_width=True)
+        afficher_photo(infos_zone["photo"])
+elif "err_zones" in st.session_state:
+    st.caption(f"ℹ️ Onglet « Zones » illisible, pas de photo : {st.session_state['err_zones']}")
 
 c1, c2, c3 = st.columns(3)
 c1.metric("Articles", len(df_zone))
