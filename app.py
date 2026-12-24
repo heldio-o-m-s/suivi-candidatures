@@ -315,6 +315,7 @@ def libelle(r: pd.Series) -> str:
 # Interface
 # ---------------------------------------------------------------------------
 st.title("📦 Gestion de Stock")
+st.caption("Version 24/12 · racks + photos")
 
 try:
     df = charger_donnees()
